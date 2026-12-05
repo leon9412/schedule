@@ -1,0 +1,659 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AMD工作排程</title>
+  <script defer src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.19/index.global.min.js"></script>
+  <script defer src="https://accounts.google.com/gsi/client"></script>
+  <style>
+    :root { font: 16px/1.5 system-ui, sans-serif; color: #162438; background: #f4f6fa; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    [hidden] { display: none !important; }
+    main { max-width: 1200px; padding: 1rem; margin: auto; }
+    h1 { margin: 0; font-size: 1.55rem; }
+    h2 { margin-top: 0; }
+    .panel { background: white; padding: 1rem; margin-top: 1rem; border-radius: 12px; }
+    .row { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
+    .between { justify-content: space-between; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+    label { display: grid; gap: .25rem; }
+    button, input, select { font: inherit; border: 1px solid #a2adbb; border-radius: 6px; padding: .45rem; }
+    button { background: white; color: inherit; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: wait; }
+    button.primary { background: #174da1; color: white; border-color: #174da1; }
+    button.danger { color: #a51c25; }
+    fieldset { min-width: 0; margin: .75rem 0; border: 1px solid #c8d0da; border-radius: 6px; }
+    .choices { display: flex; gap: .5rem 1rem; flex-wrap: wrap; }
+    .choices label { display: flex; align-items: center; overflow-wrap: anywhere; }
+    dialog { width: min(600px, calc(100% - 2rem)); max-height: 90dvh; border: 0; border-radius: 12px; padding: 1rem; }
+    dialog::backdrop { background: #101b30a8; }
+    #status, #formMessage, #formHint { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #calendar { min-height: 22rem; }
+    .fc-event { cursor: pointer; }
+    .event-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .muted { color: #4d5970; }
+    #legend span { padding: .15rem .5rem; border-radius: 4px; color: #111; }
+    @media (max-width: 580px) {
+      main { padding: .55rem; }
+      .panel { padding: .65rem; }
+      .fc .fc-toolbar-title { font-size: 1.05rem; }
+      .fc .fc-button { padding: .25rem .45rem; }
+      .fc .fc-event { font-size: .72rem; }
+      .grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header class="row between">
+    <h1>AMD工作排程</h1>
+    <div class="row">
+      <span id="identity"></span>
+      <button id="signOut" type="button" hidden>登出</button>
+    </div>
+  </header>
+
+  <div id="login" class="panel" hidden>
+    <p>請使用已加入團隊白名單的 Google 帳號登入。</p>
+    <div id="googleButton"></div>
+  </div>
+  <p id="status" role="status" aria-live="polite"></p>
+
+  <section id="workspace" class="panel" aria-label="工作月曆" hidden>
+    <div class="row between">
+      <div class="row" aria-label="工作篩選">
+        <label>人員<select id="filterPeople"></select></label>
+        <label>設備<select id="filterEquipment"></select></label>
+        <label>車輛<select id="filterVehicles"></select></label>
+      </div>
+      <div class="row">
+        <button id="reload" type="button">重新整理</button>
+        <button id="newTask" class="primary" type="button">新增工作</button>
+      </div>
+    </div>
+    <p id="legend" class="row" aria-label="工作型態色標"></p>
+    <div id="calendar"></div>
+  </section>
+</main>
+
+<dialog id="taskDialog" aria-labelledby="dialogTitle">
+  <form id="taskForm">
+    <h2 id="dialogTitle"></h2>
+    <label>標題<input id="title" required></label>
+    <label>委託單位
+      <input id="clientOrganization" type="text" placeholder="例如：○○工程顧問公司">
+    </label>
+    <div class="grid">
+      <label>工作型態<select id="type" required></select></label>
+      <div></div>
+      <label>起日<input id="start" type="date" required></label>
+      <label>迄日（含當天）<input id="end" type="date" required></label>
+    </div>
+    <fieldset><legend>人員（至少一人）</legend><div id="people" class="choices"></div></fieldset>
+    <fieldset><legend>設備</legend><div id="equipment" class="choices"></div></fieldset>
+    <fieldset><legend>車輛</legend><div id="vehicles" class="choices"></div></fieldset>
+    <p id="metadata" class="muted"></p>
+    <p id="formHint" class="muted"></p>
+    <p id="formMessage" role="status" aria-live="polite"></p>
+    <div class="row between">
+      <button id="deleteTask" class="danger" type="button">刪除</button>
+      <div class="row">
+        <button id="closeTask" type="button">關閉</button>
+        <button id="saveTask" class="primary" type="submit">儲存</button>
+      </div>
+    </div>
+  </form>
+</dialog>
+
+<script>
+'use strict';
+
+const CONFIG = {
+  demo: false,
+  clientId: 'AKfycbzfu6IWrI5VP_r6vChshRQCFEhbbOM6eDcL5n19SqBDS1hcnrpl9rJj3k7ZIH6gvjQ',
+  apiUrl: 'https://script.google.com/macros/s/AKfycbzfu6IWrI5VP_r6vChshRQCFEhbbOM6eDcL5n19SqBDS1hcnrpl9rJj3k7ZIH6gvjQ/exec',
+};
+
+const $ = id => document.getElementById(id);
+const KEYS = ['people', 'equipment', 'vehicles'];
+const LABELS = { people: '人員', equipment: '設備', vehicles: '車輛' };
+const FILTERS = {
+  people: 'filterPeople',
+  equipment: 'filterEquipment',
+  vehicles: 'filterVehicles',
+};
+
+let token = '';
+let session = 0;
+let directory = null;
+let calendar = null;
+let editing = null;
+let busy = false;
+let stale = false;
+
+class ApiError extends Error {
+  constructor(code, message, details) {
+    super(message || code);
+    this.code = code;
+    this.details = details;
+  }
+}
+
+// 純日期使用 UTC 做日曆加減，不受裝置時區或夏令時間影響。
+function shiftDay(iso, days) {
+  const date = new Date(iso + 'T00:00:00Z');
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+function today() {
+  const parts = new Intl.DateTimeFormat('en', {
+    timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts();
+  const fields = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  return `${fields.year}-${fields.month}-${fields.day}`;
+}
+
+function dateTime(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? String(value) :
+    date.toLocaleString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false });
+}
+
+function putOption(select, value, label) {
+  const option = document.createElement('option');
+  option.value = value;
+  option.textContent = label;
+  select.append(option);
+}
+
+function catalog(key) {
+  if (key === 'people') {
+    return directory.users.map(u => ({
+      id: u.email, label: u.displayName || u.email, enabled: u.enabled !== false,
+    }));
+  }
+  const type = key === 'equipment' ? 'equipment' : 'vehicle';
+  return directory.resources.filter(r => r.type === type).map(r => ({
+    id: r.id, label: r.name, enabled: r.enabled !== false,
+  }));
+}
+
+function labelFor(key, id) {
+  return catalog(key).find(item => item.id === id)?.label || id;
+}
+
+function colorFor(type) {
+  const color = directory.types.find(item => item.name === type)?.color;
+  return /^#[0-9a-f]{6}$/i.test(color || '') ? color : '#9E9E9E';
+}
+
+function overlaps(a, b) {
+  return a.start <= b.end && b.start <= a.end;
+}
+
+function shared(a, b) {
+  return Object.fromEntries(KEYS.map(key => [
+    key, (a[key] || []).filter(id => (b[key] || []).includes(id)),
+  ]));
+}
+
+function hasShared(resources) {
+  return KEYS.some(key => resources[key].length > 0);
+}
+
+async function api(action, payload = {}) {
+  if (CONFIG.demo) return demoApi(action, payload);
+  const epoch = session;
+  let response;
+  try {
+    response = await fetch(CONFIG.apiUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      credentials: 'omit',
+      redirect: 'follow',
+      body: JSON.stringify({ token, action, payload }),
+    });
+  } catch {
+    throw new ApiError('NETWORK', '無法連線。請確認網路、API 部署與跨來源設定。');
+  }
+
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    throw new ApiError('SERVER', `API 沒有回傳 JSON（HTTP ${response.status}）。`);
+  }
+  if (epoch !== session) throw new ApiError('CANCELLED', '登入狀態已變更。');
+
+  if (body?.ok === false) {
+    if (body.error === 'UNAUTHORIZED' || body.error === 'FORBIDDEN') {
+      signOut(body.error === 'UNAUTHORIZED'
+        ? '登入已失效，請重新登入。'
+        : '此帳號未開通或已停用，請聯絡部署者。');
+    }
+    throw new ApiError(body.error, body.message, body.details);
+  }
+  if (!response.ok || body?.ok !== true || !body.data) {
+    throw new ApiError('SERVER', 'API 回應格式不符。');
+  }
+  return body.data;
+}
+
+function signOut(message = '已登出。') {
+  session++;
+  token = '';
+  if ($('taskDialog').open) $('taskDialog').close();
+  calendar?.destroy();
+  calendar = null;
+  directory = null;
+  editing = null;
+  $('workspace').hidden = true;
+  $('signOut').hidden = true;
+  $('identity').textContent = '';
+  $('login').hidden = false;
+  $('status').textContent = message;
+  window.google?.accounts?.id?.disableAutoSelect();
+}
+
+async function launch(credential = '') {
+  const epoch = ++session;
+  token = credential;
+  $('status').textContent = '載入中…';
+  try {
+    const data = await api('init');
+    if (epoch !== session) return;
+    directory = data;
+    $('identity').textContent = CONFIG.demo ? '示範模式' :
+      (data.me.displayName || data.me.email);
+    $('login').hidden = true;
+    $('signOut').hidden = CONFIG.demo;
+    $('workspace').hidden = false;
+    $('status').textContent = CONFIG.demo
+      ? '示範資料僅存在此頁記憶體，重新整理網頁會復原；不會寄出通知。'
+      : '';
+    renderDirectory();
+    renderCalendar();
+  } catch (error) {
+    if (epoch === session) $('status').textContent = error.message;
+  }
+}
+
+function renderDirectory() {
+  for (const key of KEYS) {
+    const select = $(FILTERS[key]);
+    select.replaceChildren();
+    putOption(select, '', '全部');
+    for (const item of catalog(key)) {
+      putOption(select, item.id, item.label + (item.enabled ? '' : '（停用）'));
+    }
+  }
+
+  $('legend').replaceChildren();
+  for (const type of directory.types) {
+    const chip = document.createElement('span');
+    chip.textContent = type.name;
+    chip.style.background = colorFor(type.name);
+    $('legend').append(chip);
+  }
+}
+
+function renderCalendar() {
+  if (!window.FullCalendar) throw new Error('月曆元件未載入，請重新整理網頁。');
+  calendar?.destroy();
+  const epoch = session;
+  calendar = new FullCalendar.Calendar($('calendar'), {
+    initialView: 'dayGridMonth',
+    initialDate: today(),
+    firstDay: 1,
+    height: 'auto',
+    dayMaxEvents: 3,
+    headerToolbar: { left: 'prev,next today', center: 'title', right: '' },
+    buttonText: { today: '今天' },
+    titleFormat: { year: 'numeric', month: 'long' },
+    dayHeaderContent: arg => ['日', '一', '二', '三', '四', '五', '六'][arg.date.getDay()],
+    moreLinkContent: arg => `+${arg.num} 更多`,
+    dateClick: arg => openTask(null, arg.dateStr),
+    eventClick: arg => openTask(arg.event.extendedProps.task),
+    eventContent: arg => {
+      const node = document.createElement('span');
+      node.className = 'event-title';
+      const warning = arg.event.extendedProps.conflict;
+      node.textContent = (warning ? '⚠ ' : '') + arg.event.title;
+      node.title = (warning ? '資源衝突：' : '') + arg.event.title;
+      return { domNodes: [node] };
+    },
+    events: async info => {
+      try {
+        const { tasks } = await api('listTasks', {
+          from: info.startStr.slice(0, 10),
+          to: shiftDay(info.endStr.slice(0, 10), -1),
+        });
+
+        if (epoch !== session) return [];
+
+        // 先算衝突再篩選，避免隱藏另一筆工作時連警告也消失。
+        const flagged = new Set();
+        for (let i = 0; i < tasks.length; i++) {
+          for (let j = i + 1; j < tasks.length; j++) {
+            if (overlaps(tasks[i], tasks[j]) &&
+                hasShared(shared(tasks[i], tasks[j]))) {
+              flagged.add(tasks[i].id);
+              flagged.add(tasks[j].id);
+            }
+          }
+        }
+
+        const selected = Object.fromEntries(
+          KEYS.map(key => [key, $(FILTERS[key]).value])
+        );
+
+        const status = $('status');
+        if (status.textContent.startsWith('月曆載入失敗：')) {
+          status.textContent = '';
+        }
+
+        return tasks
+          .filter(task => KEYS.every(key =>
+            !selected[key] || (task[key] || []).includes(selected[key])
+          ))
+          .map(task => ({
+            id: task.id,
+            title: task.title,
+            start: task.start,
+            end: shiftDay(task.end, 1),
+            allDay: true,
+            backgroundColor: colorFor(task.type),
+            borderColor: colorFor(task.type),
+            textColor: '#111111',
+            extendedProps: { task, conflict: flagged.has(task.id) },
+          }));
+      } catch (error) {
+        if (epoch !== session) return [];
+        $('status').textContent = `月曆載入失敗：${error.message}`;
+        throw error;
+      }
+    },
+  });
+  calendar.render();
+}
+
+function openTask(task, date = today()) {
+  if (!directory || busy || $('taskDialog').open) return;
+  editing = task;
+  stale = false;
+  $('taskForm').reset();
+  $('dialogTitle').textContent = task ? '工作詳情與編輯' : '新增工作';
+  $('title').value = task?.title || '';
+  $('clientOrganization').value = task?.clientOrganization ?? '';
+  $('start').value = task?.start || date;
+  $('end').value = task?.end || date;
+  $('type').replaceChildren();
+  putOption($('type'), '', '請選擇');
+  for (const item of directory.types) putOption($('type'), item.name, item.name);
+  if (task && !directory.types.some(item => item.name === task.type)) {
+    putOption($('type'), task.type, `${task.type}（已不在清單）`);
+  }
+  $('type').value = task?.type || '';
+
+  let legacy = false;
+  for (const key of KEYS) {
+    const root = $(key);
+    root.replaceChildren();
+    const selected = new Set(task?.[key] || []);
+    const choices = catalog(key);
+    const known = new Set(choices.map(item => item.id));
+    for (const id of selected) {
+      if (!known.has(id)) choices.push({ id, label: id, enabled: false });
+    }
+    for (const item of choices) {
+      if (!item.enabled && !selected.has(item.id)) continue;
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.value = item.id;
+      input.checked = selected.has(item.id);
+      if (!item.enabled) {
+        legacy = true;
+        // 舊指派可移除；取消後不能重新選取。
+        input.addEventListener('change', () => { if (!input.checked) input.disabled = true; });
+      }
+      const label = document.createElement('label');
+      label.append(input, item.label + (item.enabled ? '' : '（已停用）'));
+      root.append(label);
+    }
+    if (!root.childElementCount) root.textContent = '無可選項目';
+  }
+
+  $('metadata').textContent = task
+    ? `建立：${labelFor('people', task.createdBy || '—')} · ${dateTime(task.createdAt)}\n` +
+      `最後修改：${labelFor('people', task.updatedBy || '—')} · ${dateTime(task.updatedAt)} · 第 ${task.version} 版`
+    : '';
+  $('formHint').textContent = legacy ? '停用項目是舊指派：可保留或移除，不可重新指派。' : '';
+  $('formMessage').textContent = '';
+  $('deleteTask').hidden = !task;
+  setBusy(false);
+  $('taskDialog').showModal();
+}
+
+function setBusy(value) {
+  busy = value;
+  $('closeTask').disabled = value;
+  $('saveTask').disabled = value || stale;
+  $('deleteTask').disabled = value || stale;
+}
+
+function readTask() {
+  const task = {
+    title: $('title').value.trim(),
+    clientOrganization: $('clientOrganization').value.trim(),
+    type: $('type').value,
+    start: $('start').value,
+    end: $('end').value,
+  };
+  for (const key of KEYS) {
+    task[key] = [...$(key).querySelectorAll('input:checked')].map(input => input.value);
+  }
+  if (editing) Object.assign(task, { id: editing.id, version: editing.version });
+  if (!task.title) throw new Error('請輸入標題。');
+  if (!directory.types.some(item => item.name === task.type)) throw new Error('請選擇有效的工作型態。');
+  if (!task.start || !task.end || task.end < task.start) throw new Error('迄日不得早於起日。');
+  if (!task.people.length) throw new Error('請至少選擇一名人員。');
+  return task;
+}
+
+function conflictText(error) {
+  const conflicts = error.details?.conflicts;
+  if (!Array.isArray(conflicts) || !conflicts.length) return error.message || '偵測到資源衝突。';
+  const lines = conflicts.slice(0, 8).map(c => {
+    const task = c.task || c;
+    const resources = c.shared || {};
+    const names = KEYS.flatMap(key => (Array.isArray(resources[key]) ? resources[key] : [])
+      .map(id => `${LABELS[key]}：${labelFor(key, id)}`));
+    const dates = task.start && task.end ? `（${task.start} ～ ${task.end}）` : '';
+    return `• ${task.title || task.id || c.taskId || '其他工作'}${dates}` +
+      (names.length ? `：${names.join('、')}` : '');
+  });
+  if (conflicts.length > 8) lines.push(`另有 ${conflicts.length - 8} 筆。`);
+  return lines.join('\n');
+}
+
+function handleWriteError(error) {
+  if (!$('taskDialog').open) return;
+  if (error.code === 'VERSION_MISMATCH' || error.code === 'NOT_FOUND') {
+    stale = true;
+    $('formMessage').textContent = '這筆工作已更新或刪除。請先複製尚未儲存的內容，再關閉並重新開啟工作。';
+    calendar?.refetchEvents();
+  } else {
+    $('formMessage').textContent = error.message;
+  }
+}
+
+function writeDone(text) {
+  $('taskDialog').close();
+  $('status').textContent = text;
+  calendar?.refetchEvents();
+}
+
+$('taskForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (busy || stale) return;
+  $('formMessage').textContent = '';
+  let task;
+  try {
+    task = readTask();
+  } catch (error) {
+    $('formMessage').textContent = error.message;
+    return;
+  }
+
+  const action = editing ? 'updateTask' : 'createTask';
+  const epoch = session;
+  setBusy(true);
+  try {
+    try {
+      await api(action, { task, force: false });
+    } catch (error) {
+      if (epoch !== session) return;
+      if (error.code !== 'CONFLICT') throw error;
+      const text = conflictText(error);
+      $('formMessage').textContent = `資源衝突：\n${text}`;
+      if (!window.confirm(`偵測到資源衝突：\n${text}\n\n仍要儲存這筆工作嗎？`)) return;
+      await api(action, { task, force: true });
+    }
+    if (epoch === session) writeDone('工作已儲存。');
+  } catch (error) {
+    if (epoch === session) handleWriteError(error);
+  } finally {
+    setBusy(false);
+  }
+});
+
+$('deleteTask').addEventListener('click', async () => {
+  if (!editing || busy || stale) return;
+  if (!window.confirm(`確定刪除「${editing.title}」？刪除後不會顯示在月曆。`)) return;
+  const epoch = session;
+  setBusy(true);
+  try {
+    await api('deleteTask', { id: editing.id, version: editing.version });
+    if (epoch === session) writeDone('工作已刪除。');
+  } catch (error) {
+    if (epoch === session) handleWriteError(error);
+  } finally {
+    setBusy(false);
+  }
+});
+
+$('taskDialog').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+$('closeTask').addEventListener('click', () => $('taskDialog').close());
+$('newTask').addEventListener('click', () => openTask(null));
+$('reload').addEventListener('click', () => {
+  $('status').textContent = '';
+  calendar?.refetchEvents();
+});
+$('signOut').addEventListener('click', () => signOut());
+for (const key of KEYS) {
+  $(FILTERS[key]).addEventListener('change', () => calendar?.refetchEvents());
+}
+
+// 示範 API：同一份前端可在沒有後端時測試所有主要操作。
+const demoDirectory = {
+  me: { email: 'mei@example.test', displayName: '小美' },
+  users: [
+    { email: 'mei@example.test', displayName: '小美', enabled: true },
+    { email: 'an@example.test', displayName: '小安', enabled: true },
+  ],
+  resources: [
+    { id: 'eq-1', type: 'equipment', name: '測量設備 A', enabled: true },
+    { id: 'car-1', type: 'vehicle', name: '公務車 1', enabled: true },
+  ],
+  types: [
+    { name: '陸上', color: '#4CAF50' },
+    { name: '海域', color: '#2196F3' },
+    { name: '建聲', color: '#9E9E9E' },
+    { name: '其他', color: '#FF9800' },
+  ],
+};
+
+const demoOwner = demoDirectory.me.email;
+const demoTimestamp = new Date().toISOString();
+const demoTasks = [{
+  id: 'demo-1', title: '陸上現勘', type: '陸上',
+  start: today(), end: shiftDay(today(), 2),
+  people: ['mei@example.test'], equipment: ['eq-1'], vehicles: ['car-1'],
+  version: 1, createdBy: demoOwner, updatedBy: demoOwner,
+  createdAt: demoTimestamp, updatedAt: demoTimestamp,
+}];
+
+function demoApi(action, payload) {
+  if (action === 'init') return structuredClone(demoDirectory);
+  if (action === 'listTasks') {
+    return { tasks: structuredClone(demoTasks.filter(t =>
+      !t.deletedAt && t.start <= payload.to && payload.from <= t.end
+    )) };
+  }
+
+  const candidate = payload.task;
+  const old = action === 'createTask' ? null : demoTasks.find(t =>
+    !t.deletedAt && t.id === (candidate?.id || payload.id)
+  );
+  if (action !== 'createTask' && !old) throw new ApiError('NOT_FOUND', '找不到工作。');
+  if (old && old.version !== (candidate?.version ?? payload.version)) {
+    throw new ApiError('VERSION_MISMATCH', '工作已被修改。');
+  }
+  const now = new Date().toISOString();
+  if (action === 'deleteTask') {
+    Object.assign(old, { deletedAt: now, deletedBy: demoOwner, version: old.version + 1 });
+    return { id: old.id };
+  }
+
+  const conflicts = demoTasks.filter(t => !t.deletedAt && t.id !== old?.id && overlaps(t, candidate))
+    .map(t => ({ task: t, shared: shared(t, candidate) }))
+    .filter(c => hasShared(c.shared));
+  if (conflicts.length && !payload.force) {
+    throw new ApiError('CONFLICT', '資源衝突。', { conflicts });
+  }
+  const task = {
+    ...candidate,
+    id: old?.id || globalThis.crypto?.randomUUID?.() || `demo-${Date.now()}`,
+    version: (old?.version || 0) + 1,
+    createdBy: old?.createdBy || demoOwner,
+    createdAt: old?.createdAt || now,
+    updatedBy: demoOwner,
+    updatedAt: now,
+  };
+  if (old) Object.assign(old, task);
+  else demoTasks.push(task);
+  return { task: structuredClone(task) };
+}
+
+window.addEventListener('load', () => {
+  if (CONFIG.demo) {
+    launch();
+    return;
+  }
+  $('login').hidden = false;
+  if (!CONFIG.clientId || !CONFIG.apiUrl) {
+    $('status').textContent = '請先在 CONFIG 填入 Google Client ID 與正式 API 網址。';
+    return;
+  }
+  if (!window.google?.accounts?.id) {
+    $('status').textContent = 'Google 登入元件未載入，請重新整理或確認網路設定。';
+    return;
+  }
+  google.accounts.id.initialize({
+    client_id: CONFIG.clientId,
+    callback: result => {
+      if (result.credential) launch(result.credential);
+      else $('status').textContent = '未取得 Google 登入憑證。';
+    },
+  });
+  google.accounts.id.renderButton($('googleButton'), {
+    type: 'standard', theme: 'outline', size: 'large', locale: 'zh-TW',
+  });
+});
+</script>
+</body>
+</html>
