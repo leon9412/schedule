@@ -128,7 +128,7 @@
       <div class="row" aria-label="工作篩選">
         <label>人員<select id="filterPeople"></select></label>
         <label>設備<select id="filterEquipment"></select></label>
-        <label>車輛<select id="filterVehicles"></select></label>
+        <label>車輛<select id="filterVehicle"></select></label>
       </div>
       <div class="row">
         <button id="reload" type="button">重新整理月曆</button>
@@ -172,9 +172,9 @@
       <legend>設備</legend>
       <div id="equipment" class="choices"></div>
     </fieldset>
-    <fieldset id="vehiclesFieldset">
+    <fieldset id="vehicleFieldset">
       <legend>車輛</legend>
-      <div id="vehicles" class="choices"></div>
+      <div id="vehicle" class="choices"></div>
     </fieldset>
 
     <p id="metadata" class="muted"></p>
@@ -207,12 +207,12 @@ const CONFIG = {
 };
 
 const $ = id => document.getElementById(id);
-const KEYS = ['people', 'equipment', 'vehicles'];
-const LABELS = { people: '人員', equipment: '設備', vehicles: '車輛' };
+const KEYS = ['people', 'equipment', 'vehicle'];
+const LABELS = { people: '人員', equipment: '設備', vehicle: '車輛' };
 const FILTERS = {
   people: 'filterPeople',
   equipment: 'filterEquipment',
-  vehicles: 'filterVehicles',
+  vehicle: 'filterVehicle',
 };
 const WRITE_ACTIONS = new Set([
   'createTask', 'updateTask', 'deleteTask',
@@ -683,7 +683,7 @@ function refreshOperationUI() {
 
   for (const id of [
     'title', 'clientOrganization', 'type', 'start', 'end',
-    'peopleFieldset', 'equipmentFieldset', 'vehiclesFieldset',
+    'peopleFieldset', 'equipmentFieldset', 'vehicleFieldset',
   ]) {
     $(id).disabled = locked;
   }
@@ -1145,7 +1145,7 @@ const demoTasks = [{
   end: shiftDay(today(), 2),
   people: ['mei@example.test'],
   equipment: ['eq-1'],
-  vehicles: ['car-1'],
+  vehicle: ['car-1'],
   version: 1,
   createdBy: demoOwner,
   updatedBy: demoOwner,
@@ -1283,7 +1283,7 @@ function demoWrite(action, payload) {
     end: candidate.end,
     people: clone(candidate.people),
     equipment: clone(candidate.equipment),
-    vehicles: clone(candidate.vehicles),
+    vehicle: clone(candidate.vehicle),
     id: old?.id || newRequestId(),
     version: (old?.version || 0) + 1,
     createdBy: old?.createdBy || demoOwner,
