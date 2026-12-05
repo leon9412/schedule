@@ -151,7 +151,7 @@
 <dialog id="taskDialog" aria-labelledby="dialogTitle">
   <form id="taskForm">
     <h2 id="dialogTitle"></h2>
-    <label>標題<input id="title" required></label>
+    <label>標題<input id="title" required maxlength="200"></label>
     <label>委託單位
       <input id="clientOrganization" type="text"
              placeholder="例如：○○工程顧問公司">
@@ -174,7 +174,7 @@
     </fieldset>
     <fieldset id="vehicleFieldset">
       <legend>車輛</legend>
-      <div id="vehicle" class="choices"></div>
+      <div id="vehicles" class="choices"></div>
     </fieldset>
 
     <p id="metadata" class="muted"></p>
@@ -198,7 +198,6 @@
 'use strict';
 
 const CONFIG = {
-  demo: false,
   clientId:
     '656057687571-2cpqqei805k14taci4rtddp13ptsneri.apps.googleusercontent.com',
   apiUrl:
@@ -207,12 +206,19 @@ const CONFIG = {
 };
 
 const $ = id => document.getElementById(id);
-const KEYS = ['people', 'equipment', 'vehicle'];
-const LABELS = { people: '人員', equipment: '設備', vehicle: '車輛' };
+
+// 工作資料的車輛欄位統一使用 vehicles（複數）。
+// Resources 的類型仍為 vehicle（單數）。
+const KEYS = ['people', 'equipment', 'vehicles'];
+const LABELS = {
+  people: '人員',
+  equipment: '設備',
+  vehicles: '車輛',
+};
 const FILTERS = {
   people: 'filterPeople',
   equipment: 'filterEquipment',
-  vehicle: 'filterVehicle',
+  vehicles: 'filterVehicle',
 };
 const WRITE_ACTIONS = new Set([
   'createTask', 'updateTask', 'deleteTask',
@@ -223,8 +229,7 @@ const ACTION_LABELS = {
   deleteTask: '刪除工作',
 };
 
-// Google ID Token 只存在記憶體，不存入 localStorage、
-// sessionStorage、Cookie 或網址。
+// ID Token 僅存在記憶體。
 let token = '';
 let session = 0;
 let directory = null;
@@ -234,9 +239,8 @@ let busy = false;
 let stale = false;
 let dialogOperation = null;
 
-// 每個帳號最多保留一筆結果未確認的寫入。
-// 登出不會刪掉這些快照；同頁面以原帳號重新登入後可接續處理。
-// 此 Map 只存在記憶體，重新整理或關閉網頁後不會保留。
+// 未確認寫入的快照僅存在記憶體。
+// 同頁登出後以原帳號登入，可以接續原寫入。
 const operations = new Map();
 
 class ApiError extends Error {
@@ -269,7 +273,6 @@ function newRequestId() {
   return crypto.randomUUID();
 }
 
-// 純日期以 UTC 加減，避免裝置時區與夏令時間影響。
 function shiftDay(iso, days) {
   const date = new Date(iso + 'T00:00:00Z');
   date.setUTCDate(date.getUTCDate() + days);
@@ -314,25 +317,30 @@ function putOption(select, value, label) {
 
 function catalog(key) {
   if (!directory) return [];
+
   if (key === 'people') {
     return directory.users.map(u => ({
-      id: u.email,
+      value: u.email,
       label: u.displayName || u.email,
       enabled: u.enabled !== false,
     }));
   }
-  const type = key === 'equipment' ? 'equipment' : 'vehicle';
+
+  const resourceType = key === 'equipment' ? 'equipment' : 'vehicle';
+
+  // 後端用 resource.name 驗證，因此選項值必須是名稱，
+  // 不讀取不存在的 resource.id。
   return directory.resources
-    .filter(r => r.type === type)
+    .filter(r => r.type === resourceType)
     .map(r => ({
-      id: r.id,
+      value: r.name,
       label: r.name,
       enabled: r.enabled !== false,
     }));
 }
 
-function labelFor(key, id) {
-  return catalog(key).find(item => item.id === id)?.label || id;
+function labelFor(key, value) {
+  return catalog(key).find(item => item.value === value)?.label || value;
 }
 
 function colorFor(type) {
@@ -341,14 +349,13 @@ function colorFor(type) {
 }
 
 function overlaps(a, b) {
-  // start、end 均包含當日。
   return a.start <= b.end && b.start <= a.end;
 }
 
 function shared(a, b) {
   return Object.fromEntries(KEYS.map(key => [
     key,
-    (a[key] || []).filter(id => (b[key] || []).includes(id)),
+    (a[key] || []).filter(value => (b[key] || []).includes(value)),
   ]));
 }
 
@@ -356,23 +363,75 @@ function hasShared(resources) {
   return KEYS.some(key => (resources[key] || []).length > 0);
 }
 
-/*
- * requestId 由寫入流程產生，不在 api() 內重新產生。
- *
- * 請求：
- * { token, action, requestId?, payload }
- *
- * 不使用 Authorization header 或 mode: "no-cors"。
- * 本函式不做自動重試。
- */
+// 相容讀取舊前端使用的 vehicle 欄位。
+// 新寫入一律使用 vehicles，不傳送 vehicle。
+function normalizeTask(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ApiError('SERVER', '工作資料格式不正確。');
+  }
+
+  const task = { ...raw };
+  const vehicleValues = raw.vehicles !== undefined
+    ? raw.vehicles
+    : (raw.vehicle ?? []);
+
+  for (const key of KEYS) {
+    const values = key === 'vehicles'
+      ? vehicleValues
+      : (raw[key] ?? []);
+
+    if (!Array.isArray(values) ||
+        values.some(value => typeof value !== 'string')) {
+      throw new ApiError(
+        'SERVER',
+        `工作「${raw.title || raw.id || ''}」的${LABELS[key]}資料格式不正確。`
+      );
+    }
+
+    task[key] = [...new Set(values)];
+  }
+
+  delete task.vehicle;
+  return task;
+}
+
+function validateDirectory(data) {
+  if (!data?.me?.email ||
+      !Array.isArray(data.users) ||
+      !Array.isArray(data.resources) ||
+      !Array.isArray(data.types)) {
+    throw new ApiError('SERVER', 'init 回應缺少必要的名錄資料。');
+  }
+
+  const names = new Set();
+
+  for (const resource of data.resources) {
+    if (!resource ||
+        !['equipment', 'vehicle'].includes(resource.type) ||
+        typeof resource.name !== 'string' ||
+        !resource.name.trim() ||
+        ['undefined', 'null'].includes(resource.name)) {
+      throw new ApiError(
+        'SERVER',
+        'Resources 資料格式不正確：需有 type、有效 name 與 enabled。'
+      );
+    }
+
+    const key = JSON.stringify([resource.type, resource.name]);
+    if (names.has(key)) {
+      throw new ApiError(
+        'SERVER',
+        `Resources 有同類型的重複名稱：${resource.name}`
+      );
+    }
+    names.add(key);
+  }
+}
+
 async function api(action, payload = {}, requestId) {
   if (WRITE_ACTIONS.has(action) &&
       (typeof requestId !== 'string' || !requestId)) {
     throw new ApiError('CLIENT', '寫入操作缺少 requestId。');
-  }
-
-  if (CONFIG.demo) {
-    return demoApi(action, payload, requestId);
   }
 
   const epoch = session;
@@ -421,14 +480,10 @@ async function api(action, payload = {}, requestId) {
     clearTimeout(timer);
   }
 
-  // 讀取可丟棄舊登入狀態的回應。
-  // 寫入仍須解析其結果，更新原帳號的操作狀態，
-  // 以免登出後遺失「已成功／仍待確認」資訊。
   if (!WRITE_ACTIONS.has(action) && epoch !== session) {
     throw new ApiError('CANCELLED', '登入狀態已變更。');
   }
 
-  // Apps Script 的錯誤不能只由 HTTP status 判斷。
   if (result?.ok === false) {
     const code = result.error || 'SERVER';
     const message = result.message || code;
@@ -469,7 +524,7 @@ function signOut(message = '已登出。') {
   window.google?.accounts?.id?.disableAutoSelect();
 }
 
-async function launch(credential = '') {
+async function launch(credential) {
   const epoch = ++session;
   token = credential;
   $('status').textContent = '載入中…';
@@ -478,12 +533,7 @@ async function launch(credential = '') {
     const data = await api('init');
     if (epoch !== session) return;
 
-    if (!data?.me?.email ||
-        !Array.isArray(data.users) ||
-        !Array.isArray(data.resources) ||
-        !Array.isArray(data.types)) {
-      throw new ApiError('SERVER', 'init 回應缺少必要的名錄資料。');
-    }
+    validateDirectory(data);
 
     if ($('taskDialog').open) $('taskDialog').close();
     editing = null;
@@ -491,15 +541,11 @@ async function launch(credential = '') {
     stale = false;
     directory = data;
 
-    $('identity').textContent = CONFIG.demo
-      ? '示範模式'
-      : (data.me.displayName || data.me.email);
+    $('identity').textContent = data.me.displayName || data.me.email;
     $('login').hidden = true;
-    $('signOut').hidden = CONFIG.demo;
+    $('signOut').hidden = false;
     $('workspace').hidden = false;
-    $('status').textContent = CONFIG.demo
-      ? '示範資料只存在記憶體，重新整理網頁會復原；不會寄出通知。'
-      : '';
+    $('status').textContent = '';
 
     renderDirectory();
     renderCalendar();
@@ -518,7 +564,7 @@ function renderDirectory() {
     for (const item of catalog(key)) {
       putOption(
         select,
-        item.id,
+        item.value,
         item.label + (item.enabled ? '' : '（停用）')
       );
     }
@@ -553,8 +599,7 @@ function renderCalendar() {
       right: '',
     },
     buttonText: { today: '今天' },
-    titleFormat: arg =>
-      `${arg.date.year}年${arg.date.month + 1}月`,
+    titleFormat: arg => `${arg.date.year}年${arg.date.month + 1}月`,
     dayHeaderContent: arg =>
       ['日', '一', '二', '三', '四', '五', '六'][arg.date.getDay()],
     moreLinkContent: arg => `+${arg.num} 更多`,
@@ -573,9 +618,7 @@ function renderCalendar() {
     events: async info => {
       try {
         const data = await api('listTasks', {
-          // listTasks 的 from、to 都包含當日。
           from: info.startStr.slice(0, 10),
-          // FullCalendar 查詢範圍結束日不包含當日。
           to: shiftDay(info.endStr.slice(0, 10), -1),
         });
 
@@ -584,10 +627,9 @@ function renderCalendar() {
           throw new ApiError('SERVER', 'listTasks 回應缺少 tasks 陣列。');
         }
 
-        const tasks = data.tasks;
+        const tasks = data.tasks.map(normalizeTask);
         const flagged = new Set();
 
-        // 先計算所有工作的衝突，再套用篩選。
         for (let i = 0; i < tasks.length; i++) {
           for (let j = i + 1; j < tasks.length; j++) {
             if (overlaps(tasks[i], tasks[j]) &&
@@ -608,14 +650,13 @@ function renderCalendar() {
 
         return tasks
           .filter(task => KEYS.every(key =>
-            !selected[key] ||
-            (task[key] || []).includes(selected[key])
+            !selected[key] || task[key].includes(selected[key])
           ))
           .map(task => ({
             id: task.id,
             title: task.title,
             start: task.start,
-            // 後端 end 包含當天；FullCalendar end 不包含當天。
+            // 後端 end 含當日；FullCalendar end 不含當日。
             end: shiftDay(task.end, 1),
             allDay: true,
             backgroundColor: colorFor(task.type),
@@ -662,8 +703,7 @@ function operationMessage(op) {
 
   return `${heading}尚未確認結果。\n` +
     `${op.lastError || '未取得可確認的 API 回應。'}\n` +
-    '可按「重試原寫入」，沿用相同 requestId 與原 payload；' +
-    '不要另建新請求。\n' +
+    '可按「重試原寫入」，沿用相同 requestId 與原 payload；不要另建新請求。\n' +
     '操作快照只存在此頁記憶體，請勿重新整理或關閉網頁。\n' +
     id;
 }
@@ -680,7 +720,6 @@ function refreshOperationUI() {
   $('newTask').disabled = busy || !!op;
 
   const locked = busy || stale || !!op;
-
   for (const id of [
     'title', 'clientOrganization', 'type', 'start', 'end',
     'peopleFieldset', 'equipmentFieldset', 'vehicleFieldset',
@@ -696,7 +735,7 @@ function refreshOperationUI() {
   $('retryWrite').hidden = !showDialogRetry;
   $('retryWrite').disabled = busy;
 
-  if ($('taskDialog').open && op === dialogOperation) {
+  if ($('taskDialog').open && op && op === dialogOperation) {
     $('formMessage').textContent = operationMessage(op);
   }
 }
@@ -704,15 +743,15 @@ function refreshOperationUI() {
 function openTask(task, date = today()) {
   if (!directory || busy || $('taskDialog').open) return;
 
-  const op = currentOperation();
-  if (op) {
+  if (currentOperation()) {
     $('status').textContent =
       '目前有一筆未確認寫入，請先處理上方提示；暫不開放其他寫入。';
     refreshOperationUI();
     return;
   }
 
-  editing = task;
+  editing = task ? normalizeTask(task) : null;
+  task = editing;
   dialogOperation = null;
   stale = false;
   $('taskForm').reset();
@@ -725,7 +764,12 @@ function openTask(task, date = today()) {
   $('type').replaceChildren();
   putOption($('type'), '', '請選擇');
   for (const item of directory.types) {
-    putOption($('type'), item.name, item.name);
+    if (item.enabled === false && item.name !== task?.type) continue;
+    putOption(
+      $('type'),
+      item.name,
+      item.name + (item.enabled === false ? '（停用）' : '')
+    );
   }
   if (task && !directory.types.some(item => item.name === task.type)) {
     putOption($('type'), task.type, `${task.type}（已不在清單）`);
@@ -739,25 +783,24 @@ function openTask(task, date = today()) {
     root.replaceChildren();
     const selected = new Set(task?.[key] || []);
     const choices = catalog(key);
-    const known = new Set(choices.map(item => item.id));
+    const known = new Set(choices.map(item => item.value));
 
-    for (const id of selected) {
-      if (!known.has(id)) {
-        choices.push({ id, label: id, enabled: false });
+    for (const value of selected) {
+      if (!known.has(value)) {
+        choices.push({ value, label: value, enabled: false });
       }
     }
 
     for (const item of choices) {
-      if (!item.enabled && !selected.has(item.id)) continue;
+      if (!item.enabled && !selected.has(item.value)) continue;
 
       const input = document.createElement('input');
       input.type = 'checkbox';
-      input.value = item.id;
-      input.checked = selected.has(item.id);
+      input.value = item.value;
+      input.checked = selected.has(item.value);
 
       if (!item.enabled) {
         legacy = true;
-        // 舊指派可保留或移除；移除後不可重新選取。
         input.addEventListener('change', () => {
           if (!input.checked) input.disabled = true;
         });
@@ -766,7 +809,7 @@ function openTask(task, date = today()) {
       const label = document.createElement('label');
       label.append(
         input,
-        item.label + (item.enabled ? '' : '（已停用）')
+        item.label + (item.enabled ? '' : '（停用或不存在）')
       );
       root.append(label);
     }
@@ -780,8 +823,10 @@ function openTask(task, date = today()) {
       `最後修改：${labelFor('people', task.updatedBy || '—')} · ` +
       `${dateTime(task.updatedAt)} · 第 ${task.version} 版`
     : '';
+
+  // 目前後端不允許保留停用資源，因此不再提示「可保留」。
   $('formHint').textContent = legacy
-    ? '停用項目是舊指派：可保留或移除，不可重新指派。'
+    ? '含停用或不存在的舊指派；依目前後端規則，請移除或改選有效項目後再儲存。'
     : '';
   $('formMessage').textContent = '';
   $('deleteTask').hidden = !task;
@@ -800,8 +845,22 @@ function readTask() {
   };
 
   for (const key of KEYS) {
-    task[key] = [...$(key).querySelectorAll('input:checked')]
-      .map(input => input.value);
+    task[key] = [...new Set(
+      [...$(key).querySelectorAll('input:checked')]
+        .map(input => input.value)
+    )];
+
+    const choices = catalog(key);
+    for (const value of task[key]) {
+      if (!value ||
+          value === 'undefined' ||
+          value === 'null' ||
+          !choices.some(item => item.enabled && item.value === value)) {
+        throw new Error(
+          `${LABELS[key]}不存在或已停用：${value || '空值'}。請移除或重新選擇。`
+        );
+      }
+    }
   }
 
   if (editing) {
@@ -812,8 +871,11 @@ function readTask() {
   }
 
   if (!task.title) throw new Error('請輸入標題。');
-  if (!directory.types.some(item => item.name === task.type)) {
-    throw new Error('請選擇有效的工作型態。');
+  if (task.title.length > 200) throw new Error('標題不得超過 200 字。');
+  if (!directory.types.some(item =>
+    item.name === task.type && item.enabled !== false
+  )) {
+    throw new Error('請選擇有效且未停用的工作型態。');
   }
   if (!validDate(task.start) || !validDate(task.end)) {
     throw new Error('請輸入有效的起日與迄日。');
@@ -833,10 +895,15 @@ function conflictText(error) {
   const lines = conflicts.slice(0, 8).map(c => {
     const task = c.task || c;
     const resources = c.shared || {};
-    const names = KEYS.flatMap(key =>
-      (Array.isArray(resources[key]) ? resources[key] : [])
-        .map(id => `${LABELS[key]}：${labelFor(key, id)}`)
-    );
+    const names = KEYS.flatMap(key => {
+      const values = key === 'vehicles'
+        ? (resources.vehicles ?? resources.vehicle)
+        : resources[key];
+
+      return (Array.isArray(values) ? values : [])
+        .map(value => `${LABELS[key]}：${labelFor(key, value)}`);
+    });
+
     const dates = task.start && task.end
       ? `（${task.start} ～ ${task.end}）`
       : '';
@@ -860,7 +927,6 @@ function beginOperation(action, payload, title = '') {
     account: currentEmail(),
     action,
     requestId: newRequestId(),
-    // 保存快照；重試不能重新讀取或更改表單內容。
     payload: clone(payload),
     title,
     state: 'ready',
@@ -915,16 +981,6 @@ function writeDone(op, epoch) {
   calendar?.refetchEvents();
 }
 
-/*
- * 同一個 op 的網路重試：
- *   op.requestId 與 op.payload 均保持不變。
- *
- * 衝突確認後：
- *   建立 force:true 的新 payload，並換新的 requestId。
- *
- * OPERATION_PENDING：
- *   保存阻擋狀態，不再提供重試按鈕。
- */
 async function executeOperation(op) {
   if (!directory || busy ||
       operations.get(currentEmail()) !== op ||
@@ -951,7 +1007,6 @@ async function executeOperation(op) {
 
         if (!canConfirm) throw error;
 
-        // 若使用者已登出或切換帳號，不能代替原帳號確認衝突。
         if (epoch !== session || currentEmail() !== op.account) {
           forgetOperation(op);
           return;
@@ -967,19 +1022,16 @@ async function executeOperation(op) {
         );
 
         if (!confirmed) {
-          // CONFLICT 是明確拒絕，尚未寫入，可解除待確認狀態。
           forgetOperation(op);
           $('status').textContent = '已取消衝突寫入，工作尚未儲存。';
           return;
         }
 
-        // force:true 是另一個新請求。
-        // 先取得新 ID，避免產生 ID 失敗時部分改動操作快照。
+        // 明確衝突確認後，force:true 是新請求。
+        // 原 task.id、version 及其他欄位保持不變。
         const nextId = newRequestId();
         const nextPayload = clone(op.payload);
         nextPayload.force = true;
-
-        // 保留原 task.id、task.version 及所有欄位。
         op.requestId = nextId;
         op.payload = nextPayload;
         refreshOperationUI();
@@ -990,18 +1042,14 @@ async function executeOperation(op) {
       op.state = 'pending';
       op.lastError = error.message;
     } else if (error.code === 'NETWORK' || error.code === 'SERVER') {
-      // 未收到可確認的結果，後端可能已寫入。
-      // 保留原快照，僅允許相同 requestId / payload 的手動重試。
       op.state = 'uncertain';
       op.lastError = error.message;
     } else if (
       error.code === 'UNAUTHORIZED' || error.code === 'FORBIDDEN'
     ) {
-      // 登出已清除 Token，但保留原操作供原帳號登入後接續。
       op.state = 'auth';
       op.lastError = error.message;
     } else {
-      // 明確的業務錯誤，例如版本不符或欄位驗證失敗。
       forgetOperation(op);
       showWriteError(error, epoch, op);
     }
@@ -1055,7 +1103,7 @@ function retryCurrentOperation() {
   if (!op || busy ||
       !['uncertain', 'auth'].includes(op.state)) return;
 
-  // 不呼叫 readTask()，不產生新的 requestId。
+  // 不重新讀表單，不產生新 requestId，不改 payload。
   void executeOperation(op);
 }
 
@@ -1082,7 +1130,7 @@ $('newTask').addEventListener('click', () => openTask(null));
 $('reload').addEventListener('click', () => {
   $('status').textContent = '';
   calendar?.refetchEvents();
-  // 只重抓月曆，不會清除未確認操作或重送寫入。
+  // 僅重抓月曆，不重送寫入，也不清除操作快照。
   refreshOperationUI();
 });
 
@@ -1097,274 +1145,11 @@ for (const key of KEYS) {
 
 window.addEventListener('beforeunload', event => {
   if (!operations.size) return;
-  // 瀏覽器通常顯示自己的通用警告文字。
   event.preventDefault();
   event.returnValue = '';
 });
 
-// ------------------------------------------------------------
-// 示範 API
-// ------------------------------------------------------------
-
-const demoDirectory = {
-  me: { email: 'mei@example.test', displayName: '小美' },
-  users: [
-    { email: 'mei@example.test', displayName: '小美', enabled: true },
-    { email: 'an@example.test', displayName: '小安', enabled: true },
-  ],
-  resources: [
-    {
-      id: 'eq-1',
-      type: 'equipment',
-      name: '測量設備 A',
-      enabled: true,
-    },
-    {
-      id: 'car-1',
-      type: 'vehicle',
-      name: '公務車 1',
-      enabled: true,
-    },
-  ],
-  types: [
-    { name: '陸上', color: '#4CAF50' },
-    { name: '海域', color: '#2196F3' },
-    { name: '建聲', color: '#9E9E9E' },
-    { name: '其他', color: '#FF9800' },
-  ],
-};
-
-const demoOwner = demoDirectory.me.email;
-const demoTimestamp = new Date().toISOString();
-const demoTasks = [{
-  id: 'demo-1',
-  title: '陸上現勘',
-  clientOrganization: '',
-  type: '陸上',
-  start: today(),
-  end: shiftDay(today(), 2),
-  people: ['mei@example.test'],
-  equipment: ['eq-1'],
-  vehicle: ['car-1'],
-  version: 1,
-  createdBy: demoOwner,
-  updatedBy: demoOwner,
-  createdAt: demoTimestamp,
-  updatedAt: demoTimestamp,
-}];
-
-// 同 requestId + 同 action / payload 回傳原結果，不重複寫入。
-const demoRequests = new Map();
-
-function demoChoices(key) {
-  if (key === 'people') {
-    return demoDirectory.users.map(u => ({
-      id: u.email,
-      enabled: u.enabled !== false,
-    }));
-  }
-  const type = key === 'equipment' ? 'equipment' : 'vehicle';
-  return demoDirectory.resources
-    .filter(r => r.type === type)
-    .map(r => ({ id: r.id, enabled: r.enabled !== false }));
-}
-
-function validateDemoTask(candidate, old, force) {
-  if (!candidate || typeof candidate !== 'object' ||
-      Array.isArray(candidate)) {
-    throw new ApiError('VALIDATION', 'task 格式不正確。');
-  }
-  if (typeof force !== 'boolean') {
-    throw new ApiError('VALIDATION', 'force 必須為布林值。');
-  }
-  if (typeof candidate.title !== 'string' ||
-      !candidate.title.trim()) {
-    throw new ApiError('VALIDATION', '請輸入標題。');
-  }
-  if (typeof candidate.clientOrganization !== 'string') {
-    throw new ApiError('VALIDATION', '委託單位必須為文字。');
-  }
-  if (!demoDirectory.types.some(t => t.name === candidate.type)) {
-    throw new ApiError('VALIDATION', '工作型態無效。');
-  }
-  if (!validDate(candidate.start) || !validDate(candidate.end) ||
-      candidate.end < candidate.start) {
-    throw new ApiError('VALIDATION', '工作日期無效。');
-  }
-
-  for (const key of KEYS) {
-    const values = candidate[key];
-    if (!Array.isArray(values) ||
-        values.some(id => typeof id !== 'string' || !id) ||
-        new Set(values).size !== values.length) {
-      throw new ApiError('VALIDATION', `${LABELS[key]}格式無效。`);
-    }
-
-    const choices = demoChoices(key);
-    for (const id of values) {
-      const item = choices.find(c => c.id === id);
-      const retainedLegacy = (old?.[key] || []).includes(id);
-
-      if ((!item || !item.enabled) && !retainedLegacy) {
-        throw new ApiError(
-          'VALIDATION',
-          `${LABELS[key]}包含不存在或已停用的新指派。`
-        );
-      }
-    }
-  }
-
-  if (!candidate.people.length) {
-    throw new ApiError('VALIDATION', '請至少選擇一名人員。');
-  }
-}
-
-function demoWrite(action, payload) {
-  const candidate = payload.task;
-  const id = action === 'deleteTask' ? payload.id : candidate?.id;
-
-  const old = action === 'createTask'
-    ? null
-    : demoTasks.find(t => !t.deletedAt && t.id === id);
-
-  if (action !== 'createTask' && !old) {
-    throw new ApiError('NOT_FOUND', '找不到工作。');
-  }
-
-  // force:true 不能略過版本檢查。
-  if (old) {
-    const version = action === 'deleteTask'
-      ? payload.version
-      : candidate?.version;
-
-    if (!Number.isInteger(version) || version < 1) {
-      throw new ApiError('VALIDATION', 'version 格式無效。');
-    }
-    if (old.version !== version) {
-      throw new ApiError('VERSION_MISMATCH', '工作已被修改。');
-    }
-  }
-
-  const now = new Date().toISOString();
-
-  if (action === 'deleteTask') {
-    Object.assign(old, {
-      deletedAt: now,
-      deletedBy: demoOwner,
-      updatedAt: now,
-      updatedBy: demoOwner,
-      version: old.version + 1,
-    });
-    return { id: old.id };
-  }
-
-  // force:true 也不能略過欄位驗證。
-  validateDemoTask(candidate, old, payload.force);
-
-  const conflicts = demoTasks
-    .filter(t =>
-      !t.deletedAt &&
-      t.id !== old?.id &&
-      overlaps(t, candidate)
-    )
-    .map(t => ({ task: clone(t), shared: shared(t, candidate) }))
-    .filter(c => hasShared(c.shared));
-
-  // force 只略過此資源衝突阻擋。
-  if (conflicts.length && payload.force === false) {
-    throw new ApiError('CONFLICT', '資源衝突。', { conflicts });
-  }
-
-  const task = {
-    title: candidate.title.trim(),
-    clientOrganization: candidate.clientOrganization.trim(),
-    type: candidate.type,
-    start: candidate.start,
-    end: candidate.end,
-    people: clone(candidate.people),
-    equipment: clone(candidate.equipment),
-    vehicle: clone(candidate.vehicle),
-    id: old?.id || newRequestId(),
-    version: (old?.version || 0) + 1,
-    createdBy: old?.createdBy || demoOwner,
-    createdAt: old?.createdAt || now,
-    updatedBy: demoOwner,
-    updatedAt: now,
-  };
-
-  if (old) Object.assign(old, task);
-  else demoTasks.push(task);
-
-  return { task: clone(task) };
-}
-
-function demoApi(action, payload, requestId) {
-  if (action === 'init') return clone(demoDirectory);
-
-  if (action === 'listTasks') {
-    if (!validDate(payload.from) || !validDate(payload.to) ||
-        payload.to < payload.from) {
-      throw new ApiError('VALIDATION', '查詢日期無效。');
-    }
-    return {
-      tasks: clone(demoTasks.filter(t =>
-        !t.deletedAt &&
-        t.start <= payload.to &&
-        payload.from <= t.end
-      )),
-    };
-  }
-
-  if (!WRITE_ACTIONS.has(action)) {
-    throw new ApiError('VALIDATION', '不支援的 action。');
-  }
-
-  const fingerprint = JSON.stringify({ action, payload });
-  const saved = demoRequests.get(requestId);
-
-  if (saved) {
-    if (saved.fingerprint !== fingerprint) {
-      throw new ApiError(
-        'REQUEST_ID_MISMATCH',
-        '同一 requestId 不可搭配不同 action 或 payload。'
-      );
-    }
-    if (saved.error) {
-      throw new ApiError(
-        saved.error.code,
-        saved.error.message,
-        clone(saved.error.details)
-      );
-    }
-    return clone(saved.data);
-  }
-
-  try {
-    const data = demoWrite(action, payload);
-    demoRequests.set(requestId, {
-      fingerprint,
-      data: clone(data),
-    });
-    return clone(data);
-  } catch (error) {
-    demoRequests.set(requestId, {
-      fingerprint,
-      error: {
-        code: error.code || 'VALIDATION',
-        message: error.message,
-        details: error.details ? clone(error.details) : null,
-      },
-    });
-    throw error;
-  }
-}
-
 window.addEventListener('load', () => {
-  if (CONFIG.demo) {
-    void launch();
-    return;
-  }
-
   $('login').hidden = false;
 
   if (!CONFIG.clientId || !CONFIG.apiUrl) {
